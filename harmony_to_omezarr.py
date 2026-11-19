@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
 from itertools import accumulate, groupby, islice
+from math import isqrt
 from operator import attrgetter
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, NamedTuple
@@ -88,6 +89,7 @@ class Job(NamedTuple):
     extra: dict
     levels: int
     chunk: int
+    shard_bytes: int
     stitch: bool
 
 
@@ -262,9 +264,21 @@ def omero(channels: list[str], colors: list[str], data: np.ndarray) -> dict:
     }
 
 
-def write_array(group: zarr.Group, name: str, a: np.ndarray, chunk: int) -> None:
+def shard_shape(shape: tuple[int, int, int], chunks: tuple[int, int, int], itemsize: int, target: int) -> tuple[int, int, int]:
+    """Largest whole-chunk (c, y, x) block whose naive size fits `target` bytes, capped at the array extent."""
+    (c, h, w), (_, cy, cx) = shape, chunks
+    tile = cy * cx * itemsize
+    sc = min(c, max(1, target // tile))
+    budget = max(1, target // (sc * tile))
+    ny, nx = -(-h // cy), -(-w // cx)
+    kx = min(nx, max(1, budget // min(ny, max(1, isqrt(budget)))))
+    ky = min(ny, max(1, budget // kx))
+    return sc, ky * cy, kx * cx
+
+
+def write_array(group: zarr.Group, name: str, a: np.ndarray, chunk: int, shard_bytes: int) -> None:
     chunks = (1, *(min(chunk, s) for s in a.shape[1:]))
-    shards = (1, *(-(-s // c) * c for s, c in zip(a.shape[1:], chunks[1:])))
+    shards = shard_shape(a.shape, chunks, a.itemsize, shard_bytes)
     arr = group.create_array(name, shape=a.shape, dtype=a.dtype, chunks=chunks, shards=shards, dimension_names=("c", "y", "x"))
     arr[:] = a
 
@@ -297,12 +311,12 @@ def prepare_well(job: Job, key: tuple[int, int], tiles: list[Tile]) -> PreparedW
     return PreparedWell(key, [None] if job.stitch else fields, [prepare_image(job, key, img) for img in images])
 
 
-def write_well(target: Callable, chunk: int, well: PreparedWell) -> str:
+def write_well(target: Callable, job: Job, well: PreparedWell) -> str:
     open_image = target(*well.key, well.fields)
     for img in well.images:
         group = open_image(img.field, img.attrs)
         for i, a in enumerate(img.levels):
-            write_array(group, str(i), a, chunk)
+            write_array(group, str(i), a, job.chunk, job.shard_bytes)
     return well_name(*well.key)
 
 
@@ -343,7 +357,7 @@ def make_target(mode: str, out: Path, m: Measurement, wells: list[tuple[int, int
     return partial(plate_target, root)
 
 
-def convert(src: Path, index: Path, out: Path, mode: str, stitch: bool, levels: int, chunk: int, workers: int, overrides: dict[str, str]) -> None:
+def convert(src: Path, index: Path, out: Path, mode: str, stitch: bool, levels: int, chunk: int, shard_mb: float, workers: int, overrides: dict[str, str]) -> None:
     meta, m, tiles = parse_index(index), parse_measurement(src), scan(src)
     if not tiles:
         raise SystemExit(f"no Harmony TIFFs found in {src}")
@@ -351,11 +365,11 @@ def convert(src: Path, index: Path, out: Path, mode: str, stitch: bool, levels: 
     channels = channel_order(tiles, meta)
     extra = {"harmony": {"plate": m.plate, "measurement": m.name, "start": m.start.isoformat() if m.start else None}}
     field_count = 1 if stitch else max(len({t.field for t in ts}) for ts in wells.values())
-    job = Job(meta, channels, channel_colors(channels, meta, overrides), extra, levels, chunk, stitch)
+    job = Job(meta, channels, channel_colors(channels, meta, overrides), extra, levels, chunk, int(shard_mb * 2**20), stitch)
     target = make_target(mode, out, m, list(wells), meta, field_count, extra)
     # workers only read/stitch/downsample; all writes happen here so zarrs owns its thread pool
     for well in prefetch(partial(prepare_well, job), wells.items(), max(1, workers)):
-        print(m.plate, write_well(target, chunk, well))
+        print(m.plate, write_well(target, job, well))
 
 
 def parse_color(s: str) -> tuple[str, str]:
@@ -390,13 +404,14 @@ def main() -> None:
     p.add_argument("--stitch", action="store_true", help="translate and max-project fields into one image per well")
     p.add_argument("--color", type=parse_color, action="append", default=[], metavar="CHANNEL=RRGGBB")
     p.add_argument("--levels", type=int, default=5)
-    p.add_argument("--chunk", type=int, default=512)
+    p.add_argument("--chunk", type=int, default=512, help="chunk edge (px), same at every level")
+    p.add_argument("--shard-mb", type=float, default=64, help="target uncompressed shard size (MiB)")
     p.add_argument("--workers", type=int, default=2, help="wells prepared ahead of the writer")
     p.add_argument("--threads", type=int, default=None, help="zarrs threads (default: all logical CPUs)")
     a = p.parse_args()
     paths = resolve_paths(p, a)
     zarr.config.set({"threading.max_workers": a.threads})
-    convert(paths["input"], paths["index"], paths["out"], a.mode, a.stitch, a.levels, a.chunk, a.workers, dict(a.color))
+    convert(paths["input"], paths["index"], paths["out"], a.mode, a.stitch, a.levels, a.chunk, a.shard_mb, a.workers, dict(a.color))
 
 
 if __name__ == "__main__":
