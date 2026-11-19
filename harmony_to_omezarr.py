@@ -27,6 +27,7 @@ from typing import Callable, Iterable, Iterator, NamedTuple
 import numpy as np
 import tifffile
 import zarr
+from zarr.codecs import BloscCodec
 
 zarr.config.set({"codec_pipeline.path": "zarrs.ZarrsCodecPipeline"})
 
@@ -90,6 +91,7 @@ class Job(NamedTuple):
     levels: int
     chunk: int
     shard_bytes: int
+    clevel: int
     stitch: bool
 
 
@@ -276,10 +278,18 @@ def shard_shape(shape: tuple[int, int, int], chunks: tuple[int, int, int], items
     return sc, ky * cy, kx * cx
 
 
-def write_array(group: zarr.Group, name: str, a: np.ndarray, chunk: int, shard_bytes: int) -> None:
-    chunks = (1, *(min(chunk, s) for s in a.shape[1:]))
-    shards = shard_shape(a.shape, chunks, a.itemsize, shard_bytes)
-    arr = group.create_array(name, shape=a.shape, dtype=a.dtype, chunks=chunks, shards=shards, dimension_names=("c", "y", "x"))
+def compressors(clevel: int) -> tuple[BloscCodec, ...] | None:
+    # bitshuffle groups the mostly-empty high bits of camera uint16 data, which zstd then compresses well
+    return (BloscCodec(cname="zstd", clevel=clevel, shuffle="bitshuffle"),) if clevel else None
+
+
+def write_array(group: zarr.Group, name: str, a: np.ndarray, job: Job) -> None:
+    chunks = (1, *(min(job.chunk, s) for s in a.shape[1:]))
+    shards = shard_shape(a.shape, chunks, a.itemsize, job.shard_bytes)
+    arr = group.create_array(
+        name, shape=a.shape, dtype=a.dtype, chunks=chunks, shards=shards,
+        compressors=compressors(job.clevel), dimension_names=("c", "y", "x"),
+    )
     arr[:] = a
 
 
@@ -316,7 +326,7 @@ def write_well(target: Callable, job: Job, well: PreparedWell) -> str:
     for img in well.images:
         group = open_image(img.field, img.attrs)
         for i, a in enumerate(img.levels):
-            write_array(group, str(i), a, job.chunk, job.shard_bytes)
+            write_array(group, str(i), a, job)
     return well_name(*well.key)
 
 
@@ -357,7 +367,7 @@ def make_target(mode: str, out: Path, m: Measurement, wells: list[tuple[int, int
     return partial(plate_target, root)
 
 
-def convert(src: Path, index: Path, out: Path, mode: str, stitch: bool, levels: int, chunk: int, shard_mb: float, workers: int, overrides: dict[str, str]) -> None:
+def convert(src: Path, index: Path, out: Path, mode: str, stitch: bool, levels: int, chunk: int, shard_mb: float, clevel: int, workers: int, overrides: dict[str, str]) -> None:
     meta, m, tiles = parse_index(index), parse_measurement(src), scan(src)
     if not tiles:
         raise SystemExit(f"no Harmony TIFFs found in {src}")
@@ -365,7 +375,7 @@ def convert(src: Path, index: Path, out: Path, mode: str, stitch: bool, levels: 
     channels = channel_order(tiles, meta)
     extra = {"harmony": {"plate": m.plate, "measurement": m.name, "start": m.start.isoformat() if m.start else None}}
     field_count = 1 if stitch else max(len({t.field for t in ts}) for ts in wells.values())
-    job = Job(meta, channels, channel_colors(channels, meta, overrides), extra, levels, chunk, int(shard_mb * 2**20), stitch)
+    job = Job(meta, channels, channel_colors(channels, meta, overrides), extra, levels, chunk, int(shard_mb * 2**20), clevel, stitch)
     target = make_target(mode, out, m, list(wells), meta, field_count, extra)
     # workers only read/stitch/downsample; all writes happen here so zarrs owns its thread pool
     for well in prefetch(partial(prepare_well, job), wells.items(), max(1, workers)):
@@ -406,12 +416,13 @@ def main() -> None:
     p.add_argument("--levels", type=int, default=5)
     p.add_argument("--chunk", type=int, default=512, help="chunk edge (px), same at every level")
     p.add_argument("--shard-mb", type=float, default=64, help="target uncompressed shard size (MiB)")
+    p.add_argument("--clevel", type=int, choices=range(10), default=3, metavar="0-9", help="Blosc zstd level with bitshuffle; 0 = no compression")
     p.add_argument("--workers", type=int, default=2, help="wells prepared ahead of the writer")
     p.add_argument("--threads", type=int, default=None, help="zarrs threads (default: all logical CPUs)")
     a = p.parse_args()
     paths = resolve_paths(p, a)
     zarr.config.set({"threading.max_workers": a.threads})
-    convert(paths["input"], paths["index"], paths["out"], a.mode, a.stitch, a.levels, a.chunk, a.shard_mb, a.workers, dict(a.color))
+    convert(paths["input"], paths["index"], paths["out"], a.mode, a.stitch, a.levels, a.chunk, a.shard_mb, a.clevel, a.workers, dict(a.color))
 
 
 if __name__ == "__main__":
