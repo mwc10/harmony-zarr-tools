@@ -195,9 +195,13 @@ def parse_index(index: Path) -> Meta:
 def make_source(meta: Meta, project: bool, flip: tuple[bool, bool]) -> Source:
     times = sorted({p.time for p in meta.planes})
     cids = sorted({p.channel for p in meta.planes})
-    depth = {pid: median(p.z for p in ps) for pid, ps in group_by(attrgetter("plane"), meta.planes).items()}
+    by_plane = group_by(attrgetter("plane"), meta.planes)
+    depth = {pid: median(p.z for p in ps) for pid, ps in by_plane.items()}
     plane_ids = sorted(depth, key=depth.get)
     zs = [depth[i] for i in plane_ids]
+    spread = max(np.ptp([p.z for p in ps]) for ps in by_plane.values())
+    if len(zs) > 1 and spread > 0.25 * np.median(np.diff(zs)):
+        print(f"warning: PositionZ of one PlaneID differs by up to {spread:.2f} um between fields; planes are stacked by PlaneID", file=sys.stderr)
     pos = lambda seq: {v: i for i, v in enumerate(seq)}
     ti, ci, zi = pos(times), pos(cids), pos(plane_ids)
     described = {c.id: c for c in meta.channels}
@@ -278,7 +282,10 @@ def cast(a: np.ndarray, dtype: np.dtype) -> np.ndarray:
 
 
 def wavelet_edf(stack: np.ndarray) -> np.ndarray:
+    """Fuse layers: per-pixel sharpest detail coefficients, mean approximation."""
     h, w = stack.shape[1:]
+    if pywt.dwt_max_level(min(h, w), WAVELET) < 1:
+        return cast(stack.mean(axis=0), stack.dtype)
     approx, *details = pywt.wavedec2(stack.astype(np.float32), WAVELET, axes=(1, 2))
 
     def sharpest(bands: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...]:
@@ -288,34 +295,92 @@ def wavelet_edf(stack: np.ndarray) -> np.ndarray:
     return cast(pywt.waverec2([approx.mean(axis=0), *map(sharpest, details)], WAVELET)[:h, :w], stack.dtype)
 
 
-@lru_cache(maxsize=16)
-def project(paths: tuple[Path, ...], transmitted: bool) -> np.ndarray:
-    stack = np.stack([tifffile.imread(p) for p in paths])
+def combine(stack: np.ndarray, transmitted: bool) -> np.ndarray:
+    """Merge rule for both z projection and overlapping fields: max for fluorescence, wavelet fusion otherwise."""
     return wavelet_edf(stack) if transmitted else stack.max(axis=0)
 
 
-def field_planes(src: Source, row: int, col: int, field: int, t: int, c: int, zs: slice) -> Iterator[tuple[int, np.ndarray]]:
-    key = lambda z: (row, col, field, t, c, z)
-    if src.project:
-        paths = tuple(p for z in range(src.nz) if (p := src.paths.get(key(z))))
-        return iter([(0, project(paths, src.channels[c].transmitted))] if paths else [])
-    return ((z - zs.start, tifffile.imread(p)) for z in range(zs.start, zs.stop) if (p := src.paths.get(key(z))))
+read_plane = lru_cache(maxsize=64)(tifffile.imread)
+
+
+@lru_cache(maxsize=16)
+def project(paths: tuple[Path, ...], transmitted: bool) -> np.ndarray:
+    return combine(np.stack([tifffile.imread(p) for p in paths]), transmitted)
+
+
+Layer = Path | tuple[tuple[Path, ...], bool]  # one plane, or the planes of a z projection
+
+
+def layer(src: Source, well: tuple[int, int], field: int, t: int, c: int, z: int) -> Layer | None:
+    key = lambda zz: src.paths.get((*well, field, t, c, zz))
+    if not src.project:
+        return key(z)
+    paths = tuple(p for zz in range(src.nz) if (p := key(zz)))
+    return (paths, src.channels[c].transmitted) if paths else None
+
+
+def load(lay: Layer) -> np.ndarray:
+    return read_plane(lay) if isinstance(lay, Path) else project(*lay)
+
+
+Box = tuple[int, int, int, int]  # y0, y1, x0, x1 on the canvas
+
+
+def intersect(boxes: Iterable[Box]) -> Box:
+    y0, y1, x0, x1 = zip(*boxes)
+    return max(y0), min(y1), max(x0), min(x1)
+
+
+@lru_cache(maxsize=64)
+def overlap_sets(boxes: tuple[Box, ...]) -> tuple[tuple[int, ...], ...]:
+    """Sets of fields that exactly cover some pixel (two or more), smallest first."""
+    ys, xs = sorted({v for b in boxes for v in b[:2]}), sorted({v for b in boxes for v in b[2:]})
+    cover = {
+        tuple(i for i, (y0, y1, x0, x1) in enumerate(boxes) if y0 <= y < y1 and x0 <= x < x1)
+        for y in ys[:-1]
+        for x in xs[:-1]
+    }
+    return tuple(sorted((c for c in cover if len(c) > 1), key=len))
+
+
+@lru_cache(maxsize=256)
+def fused(layers: tuple[tuple[Layer, int, int], ...], rect: Box) -> np.ndarray:
+    y0, y1, x0, x1 = rect
+    return wavelet_edf(np.stack([load(lay)[y0 - oy : y1 - oy, x0 - ox : x1 - ox] for lay, oy, ox in layers]))
+
+
+def window(box: Box, ys: slice, xs: slice) -> tuple[Sel, Sel] | None:
+    """Part of `box` inside the block: (block slices, box-relative slices)."""
+    y0, y1, x0, x1 = max(box[0], ys.start), min(box[1], ys.stop), max(box[2], xs.start), min(box[3], xs.stop)
+    if y0 >= y1 or x0 >= x1:
+        return None
+    return (slice(y0 - ys.start, y1 - ys.start), slice(x0 - xs.start, x1 - xs.start)), (
+        slice(y0 - box[0], y1 - box[0]),
+        slice(x0 - box[2], x1 - box[2]),
+    )
 
 
 def tile_block(src: Source, reg: Region, sel: Sel) -> np.ndarray:
     ts, cs, zs, ys, xs = sel
     h, w = src.tile
     out = np.zeros(tuple(s.stop - s.start for s in sel), src.dtype)
-    hits = [
-        (f, oy, ox, max(ys.start, oy), min(ys.stop, oy + h), max(xs.start, ox), min(xs.stop, ox + w))
-        for f, oy, ox in reg.offsets
-    ]
-    for (f, oy, ox, y0, y1, x0, x1), t, c in product(
-        [hit for hit in hits if hit[3] < hit[4] and hit[5] < hit[6]], range(ts.start, ts.stop), range(cs.start, cs.stop)
-    ):
-        for z, plane in field_planes(src, *reg.well, f, t, c, zs):
-            dst = out[t - ts.start, c - cs.start, z, y0 - ys.start : y1 - ys.start, x0 - xs.start : x1 - xs.start]
-            np.maximum(dst, plane[y0 - oy : y1 - oy, x0 - ox : x1 - ox], out=dst)
+    boxes = tuple((oy, oy + h, ox, ox + w) for _, oy, ox in reg.offsets)
+    for t, c, z in product(range(ts.start, ts.stop), range(cs.start, cs.stop), range(zs.start, zs.stop)):
+        plane = out[t - ts.start, c - cs.start, z - zs.start]
+        transmitted = src.channels[c].transmitted
+        layers = [layer(src, reg.well, f, t, c, z) for f, _, _ in reg.offsets]
+        for lay, box in zip(layers, boxes):
+            if lay is not None and (win := window(box, ys, xs)):
+                dst, part = win
+                plane[dst] = load(lay)[part] if transmitted else np.maximum(plane[dst], load(lay)[part])
+        # transmitted overlaps: fuse over each whole overlap so the result does not depend on shard edges;
+        # smallest sets first, so every pixel ends with the fusion of exactly the fields covering it
+        for fields in overlap_sets(boxes) if transmitted else ():
+            present = tuple((layers[i], boxes[i][0], boxes[i][2]) for i in fields if layers[i] is not None)
+            rect = intersect(boxes[i] for i in fields)
+            if len(present) > 1 and (win := window(rect, ys, xs)):
+                dst, part = win
+                plane[dst] = fused(present, rect)[part]
     return out
 
 
@@ -326,8 +391,9 @@ def downsample_block(src: zarr.Array, factor: tuple[int, int, int], sel: Sel) ->
     return cast(a.reshape(split).mean(axis=tuple(range(1, 2 * len(f), 2)), dtype=np.float32), a.dtype)
 
 
-def next_level(lv: Level, _) -> Level:
-    f = (2 if lv.shape[2] > 1 and lv.scale[0] < 2 * lv.scale[1] else 1, 2, 2)
+def next_level(lv: Level, _, z_downsample: bool) -> Level:
+    """Halve y/x; halve z too (if allowed) while it is finer than the next level's y/x pixel."""
+    f = (2 if z_downsample and lv.shape[2] > 1 and lv.scale[0] < 2 * lv.scale[1] else 1, 2, 2)
     return Level(
         (*lv.shape[:2], *(n // k for n, k in zip(lv.shape[2:], f))),
         tuple(s * k for s, k in zip(lv.scale, f)),
@@ -336,25 +402,27 @@ def next_level(lv: Level, _) -> Level:
     )
 
 
-def pyramid(src: Source, reg: Region, levels: int) -> list[Level]:
+def pyramid(src: Source, reg: Region, levels: int, z_downsample: bool) -> list[Level]:
     base = Level(
         (src.nt, len(src.channels), 1 if src.project else src.nz, *reg.shape),
         (src.dz, *src.res),
         (src.z0, *reg.origin),
         (1, 1, 1),
     )
-    return list(takewhile(lambda lv: min(lv.shape[2:]) > 0, accumulate(range(levels - 1), next_level, initial=base)))
+    return list(takewhile(lambda lv: min(lv.shape[2:]) > 0, accumulate(range(levels - 1), partial(next_level, z_downsample=z_downsample), initial=base)))
 
 
 def shard_shape(shape: tuple[int, ...], chunks: tuple[int, ...], itemsize: int, target: int) -> tuple[int, ...]:
-    """Whole-chunk shard under `target` bytes; one t and c, y/x grown first so each tiff plane is read by few shards."""
-    nz, ny, nx = (-(-n // c) for n, c in zip(shape[2:], chunks[2:]))
+    """Whole-chunk shard under `target` bytes, filled y/x first, then z, then t, then c."""
+    nt, nc, nz, ny, nx = (-(-n // c) for n, c in zip(shape, chunks))
     budget = max(1, target // (prod(chunks) * itemsize))
-    even = lambda n, k: -(-n // -(-n // max(1, k)))
-    ky = even(ny, isqrt(budget))
-    kx = even(nx, budget // ky)
+    even = lambda n, k: -(-n // -(-n // max(1, k)))  # equal parts of at most k
+    kx = even(nx, budget // even(ny, isqrt(budget)))
+    ky = even(ny, budget // kx)
     kz = even(nz, budget // (ky * kx))
-    return 1, 1, kz * chunks[2], ky * chunks[3], kx * chunks[4]
+    kt = even(nt, budget // (ky * kx * kz))
+    kc = even(nc, budget // (ky * kx * kz * kt))
+    return tuple(k * c for k, c in zip((kt, kc, kz, ky, kx), chunks))
 
 
 def blocks(shape: tuple[int, ...], shards: tuple[int, ...]) -> Iterator[Sel]:
@@ -493,7 +561,7 @@ def prefetch(fn: Callable, items: Iterable, workers: int) -> Iterator:
 
 
 def convert(
-    index: Path, out: Path, mode: str, how: str, gap: float, flip: tuple[bool, bool], project: bool, levels: int,
+    index: Path, out: Path, mode: str, how: str, gap: float, flip: tuple[bool, bool], project: bool, levels: int, z_downsample: bool,
     chunk: tuple[int, int, int], shard_mb: float, clevel: int, workers: int, palette: str, overrides: dict[str, str],
     skip: set[tuple[int, int]],
 ) -> None:
@@ -503,7 +571,7 @@ def convert(
           f"pixel {src.res[0]:.5f} x {src.res[1]:.5f} um, z step {src.dz:.3f} um (calibration z,y,x {src.scale}); "
           f"tile {src.tile[0]} x {src.tile[1]}")
     regs = make_regions(meta, src, how, gap)
-    pyrs = {r: pyramid(src, r, levels) for r in regs}
+    pyrs = {r: pyramid(src, r, levels, z_downsample) for r in regs}
     colors = tuple(color(c, PALETTES[palette], overrides) for c in src.channels)
     attrs = lambda r, win=None: ome(
         multiscales=[multiscales(r.name, pyrs[r])], omero=omero(src.channels, colors, src.dtype, win)
@@ -567,7 +635,9 @@ def main() -> None:
     p.add_argument("--flip-y", action="store_true", help="mirror the field layout up/down (vs OrientationMatrix)")
     p.add_argument("--project", action="store_true", help="z max projection (fluorescence), wavelet EDF (brightfield/transmitted/phase)")
     p.add_argument("--levels", type=int, default=5)
-    p.add_argument("--chunk", type=parse_chunk, metavar="N|Z,Y,X", help="chunk voxels (default 64, or 1,512,512 with --project)")
+    p.add_argument("--z-downsample", choices=("auto", "never"), default="auto",
+                   help="auto: halve z with y/x while z is finer than y/x; never: y/x-only pyramid (vizarr, OMERO, Bio-Formats)")
+    p.add_argument("--chunk", type=parse_chunk, metavar="N|Z,Y,X", help="chunk voxels (default 16,128,128, or 1,512,512 with --project)")
     p.add_argument("--shard-mb", type=float, default=64, help="target uncompressed shard size (MiB)")
     p.add_argument("--clevel", type=int, choices=range(10), default=5, metavar="0-9", help="Blosc zstd level with bitshuffle; 0 = no compression")
     p.add_argument("--workers", type=int, default=4, help="threads preparing shards ahead of the writer")
@@ -584,8 +654,8 @@ def main() -> None:
     convert(
         index, out, a.mode,
         "contiguous" if a.contiguous else "all" if a.stitch else "none",
-        a.gap, (a.flip_y, a.flip_x), a.project, a.levels,
-        a.chunk or ((1, 512, 512) if a.project else (64, 64, 64)),
+        a.gap, (a.flip_y, a.flip_x), a.project, a.levels, a.z_downsample == "auto",
+        a.chunk or ((1, 512, 512) if a.project else (16, 128, 128)),
         a.shard_mb, a.clevel, a.workers, a.palette, dict(a.color), set().union(*a.skip),
     )
 
