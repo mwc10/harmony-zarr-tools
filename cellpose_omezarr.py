@@ -245,7 +245,8 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("zarr", nargs="+", help="plate or image .ome.zarr paths")
-    common.add_argument("-c", "--channels", nargs="+", required=True, help="labels or indices, <=3, cellpose order")
+    common.add_argument("--cell", help="channel to segment (label or index); fed to cellpose as channel 0")
+    common.add_argument("--nuclear", help="nuclear channel (label or index); channel 1, or channel 0 if no --cell")
     common.add_argument("--level", type=int, default=0, help="pyramid level (same for export and segment)")
 
     e = sub.add_parser("export", parents=[common], help="random slices -> TIFFs for GUI annotation/training")
@@ -260,7 +261,7 @@ def main():
     s = sub.add_parser("segment", parents=[common], help="every image/field -> labels/<name>")
     s.add_argument("-m", "--model", default="cpsam_v2",
                    help="cpsam_v2 | cpsam | cpdino | cpdino-vitb (dino needs dinov3 installed) | path to trained model")
-    s.add_argument("--name", default="cells")
+    s.add_argument("--name", help="default: cells, or nuclei with --nuclear only")
     s.add_argument("--diameter", type=float)
     s.add_argument("--flow-threshold", type=float, default=0.4)
     s.add_argument("--cellprob-threshold", type=float, default=0.0)
@@ -276,10 +277,14 @@ def main():
     gp.set_defaults(fn=lambda a: launch(min(a.path.glob("*.tif")) if a.path.is_dir() else a.path))
 
     a = p.parse_args()
-    if len(getattr(a, "channels", [])) > 3:
-        p.error("cellpose uses at most 3 channels")
+    if a.cmd != "gui":
+        a.channels = [k for k in (a.cell, a.nuclear) if k]
+        if not a.channels:
+            p.error("give --cell and/or --nuclear")
+        a.name = getattr(a, "name", None) or ("cells" if a.cell else "nuclei")
     a.fn(a)
 
 
 if __name__ == "__main__":
     main()
+    
